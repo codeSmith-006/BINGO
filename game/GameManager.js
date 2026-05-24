@@ -5,36 +5,50 @@
 const { v4: uuidv4 } = require('uuid');
 const { validateBoard, validateMove } = require('./validation');
 
+const DISCONNECT_GRACE_MS = 120000;
+const MIN_PLAYERS = 2;
+const MAX_PLAYERS = 3;
+const WIN_LINES = 5;
+
+function sanitizePlayerName(name, fallback) {
+  const trimmed = typeof name === 'string' ? name.trim().replace(/\s+/g, ' ') : '';
+  if (!trimmed) return fallback;
+  return trimmed.slice(0, 18);
+}
+
 class GameManager {
   constructor() {
-    /** @type {Map<string, Object>} roomId → room state */
     this.rooms = new Map();
-    /** @type {Map<string, string>} socketId → roomId (for disconnect handling) */
     this.socketToRoom = new Map();
-    /** @type {Map<string, NodeJS.Timeout>} playerId → disconnect timeout */
     this.disconnectTimers = new Map();
   }
 
-  /**
-   * Create a new room. Returns the room object.
-   */
-  createRoom(socketId) {
+  createRoom(socketId, maxPlayers = 2, playerName) {
+    const validatedMaxPlayers = [MIN_PLAYERS, MAX_PLAYERS].includes(maxPlayers) ? maxPlayers : MIN_PLAYERS;
     const roomId = uuidv4().slice(0, 8).toUpperCase();
     const playerId = uuidv4().slice(0, 6);
 
     const room = {
       id: roomId,
-      phase: 'lobby',       // lobby | setup | playing | gameOver
+      maxPlayers: validatedMaxPlayers,
+      phase: 'lobby',
       players: [
-        { id: playerId, socketId, role: 'host', name: 'Player 1' }
+        {
+          id: playerId,
+          socketId,
+          role: 'host',
+          name: sanitizePlayerName(playerName, 'Player 1'),
+          isConnected: true,
+        },
       ],
-      boards: {},            // playerId → 5×5 number grid
-      readyStatus: {},       // playerId → boolean
+      boards: {},
+      readyStatus: {},
       markedNumbers: new Set(),
-      lineCount: {},         // playerId → number of completed lines
+      lineCount: {},
       winner: null,
-      completedLines: {},    // playerId → Set of line identifiers already counted
+      completedLines: {},
       currentTurnPlayerId: null,
+      placements: [],
     };
 
     this.rooms.set(roomId, room);
@@ -43,36 +57,37 @@ class GameManager {
     return { room, playerId };
   }
 
-  /**
-   * Join an existing room. Returns the room + new player ID or an error.
-   */
-  joinRoom(roomId, socketId) {
+  joinRoom(roomId, socketId, playerName) {
     const room = this.rooms.get(roomId);
 
     if (!room) {
       return { error: 'Room not found' };
     }
 
-    if (room.players.length >= 2) {
-      return { error: 'Room is full' };
-    }
-
-    if (room.phase !== 'lobby') {
+    if (room.phase === 'playing' || room.phase === 'gameOver') {
       return { error: 'Game already in progress' };
     }
 
+    if (room.players.length >= room.maxPlayers) {
+      return { error: 'Room is full' };
+    }
+
     const playerId = uuidv4().slice(0, 6);
-    room.players.push({ id: playerId, socketId, role: 'joiner', name: 'Player 2' });
-    room.phase = 'setup';
+    const playerNumber = room.players.length + 1;
+    room.players.push({
+      id: playerId,
+      socketId,
+      role: 'joiner',
+      name: sanitizePlayerName(playerName, `Player ${playerNumber}`),
+      isConnected: true,
+    });
+    room.phase = room.players.length > 1 ? 'setup' : 'lobby';
 
     this.socketToRoom.set(socketId, roomId);
 
     return { room, playerId };
   }
 
-  /**
-   * Submit a player's board. Returns validation result.
-   */
   submitBoard(roomId, playerId, board) {
     const room = this.rooms.get(roomId);
     if (!room) return { error: 'Room not found' };
@@ -84,9 +99,6 @@ class GameManager {
     return { success: true };
   }
 
-  /**
-   * Mark a player as ready.
-   */
   setReady(roomId, playerId) {
     const room = this.rooms.get(roomId);
     if (!room) return { error: 'Room not found' };
@@ -96,49 +108,43 @@ class GameManager {
     }
 
     room.readyStatus[playerId] = true;
+    room.phase = 'setup';
     return { success: true, allReady: this.areAllReady(roomId) };
   }
 
-  /**
-   * Check if all players are ready.
-   */
   areAllReady(roomId) {
     const room = this.rooms.get(roomId);
     if (!room) return false;
-    return room.players.length === 2 &&
-      room.players.every(p => room.readyStatus[p.id] === true);
+
+    return room.players.length === room.maxPlayers
+      && room.players.every((player) => room.readyStatus[player.id] === true);
   }
 
-  /**
-   * Start the game (host only).
-   */
   startGame(roomId, playerId) {
     const room = this.rooms.get(roomId);
     if (!room) return { error: 'Room not found' };
 
-    const player = room.players.find(p => p.id === playerId);
+    const player = room.players.find((entry) => entry.id === playerId);
     if (!player || player.role !== 'host') {
       return { error: 'Only the host can start the game' };
     }
 
     if (!this.areAllReady(roomId)) {
-      return { error: 'Not all players are ready' };
+      return { error: 'The room must be full and every player must be ready' };
     }
 
     room.phase = 'playing';
-    room.players.forEach(p => {
-      room.lineCount[p.id] = 0;
-      room.completedLines[p.id] = new Set();
+    room.winner = null;
+    room.placements = [];
+    room.players.forEach((entry) => {
+      room.lineCount[entry.id] = 0;
+      room.completedLines[entry.id] = new Set();
     });
-    room.currentTurnPlayerId = room.players[0]?.id || null;
+    room.currentTurnPlayerId = this._getNextPlayablePlayerId(room.players, room.placements, -1);
 
     return { success: true };
   }
 
-  /**
-   * Mark a number. Returns the updated state or an error.
-   * When a number is clicked, it's marked globally (on both boards).
-   */
   markNumber(roomId, playerId, number) {
     const room = this.rooms.get(roomId);
     if (!room) return { error: 'Room not found' };
@@ -146,110 +152,155 @@ class GameManager {
     const moveValidation = validateMove(room, number, playerId);
     if (!moveValidation.valid) return { error: moveValidation.error };
 
-    // Mark the number globally
     room.markedNumbers.add(number);
-    const currentPlayerIndex = room.players.findIndex(player => player.id === playerId);
-    const nextPlayer = room.players[(currentPlayerIndex + 1) % room.players.length];
-    room.currentTurnPlayerId = nextPlayer?.id || null;
 
-    // Calculate lines for each player
     const lineUpdates = {};
     for (const player of room.players) {
       const board = room.boards[player.id];
-      const newLineCount = this._countLines(board, room.markedNumbers, room.completedLines[player.id]);
+      const completedLines = room.completedLines[player.id] || new Set();
+      const newLineCount = board
+        ? this._countLines(board, room.markedNumbers, completedLines)
+        : (room.lineCount[player.id] || 0);
+
+      room.completedLines[player.id] = completedLines;
       room.lineCount[player.id] = newLineCount;
       lineUpdates[player.id] = newLineCount;
     }
 
-    // Check win condition (first to 5 lines)
-    let winner = null;
-    for (const player of room.players) {
-      if (room.lineCount[player.id] >= 5) {
-        winner = player.id;
-        room.winner = player.id;
-        room.phase = 'gameOver';
-        break;
-      }
+    const newlyFinished = this._applyPlacements(room, playerId);
+    const activePlayers = this._getActivePlayers(room);
+    const currentPlayerIndex = room.players.findIndex((player) => player.id === playerId);
+
+    if (room.phase === 'playing') {
+      room.currentTurnPlayerId = activePlayers.length > 0
+        ? this._getNextPlayablePlayerId(room.players, room.placements, currentPlayerIndex)
+        : null;
     }
+
+    this._finalizeGameIfNeeded(room);
 
     return {
       success: true,
       number,
       markedBy: playerId,
       lineUpdates,
-      winner,
+      winner: room.winner,
       markedNumbers: Array.from(room.markedNumbers),
+      placements: room.placements,
+      newlyFinished,
+      gameOver: room.phase === 'gameOver',
     };
   }
 
-  /**
-   * Count completed lines (rows + columns) on a board given marked numbers.
-   * Updates the completedLines set to avoid double-counting.
-   */
-  _countLines(board, markedNumbers, completedLines) {
-    let totalLines = 0;
+  _applyPlacements(room, actorPlayerId) {
+    const placedIds = new Set(room.placements.map((entry) => entry.playerId));
+    const newlyFinished = room.players
+      .filter((player) => !placedIds.has(player.id) && (room.lineCount[player.id] || 0) >= WIN_LINES)
+      .sort((left, right) => {
+        if (left.id === actorPlayerId) return -1;
+        if (right.id === actorPlayerId) return 1;
+        return room.players.findIndex((player) => player.id === left.id)
+          - room.players.findIndex((player) => player.id === right.id);
+      });
 
-    // Check rows
-    for (let row = 0; row < 5; row++) {
-      const lineId = `row-${row}`;
-      if (!completedLines.has(lineId)) {
-        const allMarked = board[row].every(num => markedNumbers.has(num));
-        if (allMarked) {
-          completedLines.add(lineId);
-        }
-      }
+    for (const player of newlyFinished) {
+      room.placements.push({
+        playerId: player.id,
+        rank: room.placements.length + 1,
+      });
     }
 
-    // Check columns
-    for (let col = 0; col < 5; col++) {
-      const lineId = `col-${col}`;
-      if (!completedLines.has(lineId)) {
-        const allMarked = [0, 1, 2, 3, 4].every(row => markedNumbers.has(board[row][col]));
-        if (allMarked) {
-          completedLines.add(lineId);
-        }
-      }
+    if (!room.winner && room.placements.length > 0) {
+      room.winner = room.placements[0].playerId;
     }
 
-    totalLines = completedLines.size;
-    return totalLines;
+    return newlyFinished.map((player) => ({
+      playerId: player.id,
+      rank: room.placements.find((entry) => entry.playerId === player.id)?.rank,
+    }));
   }
 
-  /**
-   * Get room state (safe for sending to clients).
-   */
+  _finalizeGameIfNeeded(room) {
+    const activePlayers = this._getActivePlayers(room);
+
+    if (activePlayers.length > 1) {
+      return;
+    }
+
+    if (activePlayers.length === 1) {
+      const lastPlayer = activePlayers[0];
+      if (!room.placements.some((entry) => entry.playerId === lastPlayer.id)) {
+        room.placements.push({
+          playerId: lastPlayer.id,
+          rank: room.placements.length + 1,
+        });
+      }
+    }
+
+    room.phase = 'gameOver';
+    room.currentTurnPlayerId = null;
+
+    if (!room.winner && room.placements.length > 0) {
+      room.winner = room.placements[0].playerId;
+    }
+  }
+
+  _getActivePlayers(room) {
+    const placedIds = new Set(room.placements.map((entry) => entry.playerId));
+    return room.players.filter((player) => player.isConnected !== false && !placedIds.has(player.id));
+  }
+
+  _countLines(board, markedNumbers, completedLines) {
+    for (let row = 0; row < 5; row += 1) {
+      const lineId = `row-${row}`;
+      if (!completedLines.has(lineId) && board[row].every((num) => markedNumbers.has(num))) {
+        completedLines.add(lineId);
+      }
+    }
+
+    for (let col = 0; col < 5; col += 1) {
+      const lineId = `col-${col}`;
+      if (!completedLines.has(lineId)) {
+        const allMarked = [0, 1, 2, 3, 4].every((row) => markedNumbers.has(board[row][col]));
+        if (allMarked) {
+          completedLines.add(lineId);
+        }
+      }
+    }
+
+    return completedLines.size;
+  }
+
   getRoomState(roomId) {
     const room = this.rooms.get(roomId);
     if (!room) return null;
 
     return {
       id: room.id,
+      maxPlayers: room.maxPlayers,
       phase: room.phase,
-      players: room.players.map(p => ({
-        id: p.id,
-        role: p.role,
-        name: p.name,
+      players: room.players.map((player) => ({
+        id: player.id,
+        role: player.role,
+        name: player.name,
+        isConnected: player.isConnected,
       })),
       readyStatus: room.readyStatus,
       markedNumbers: Array.from(room.markedNumbers),
       lineCount: room.lineCount,
       winner: room.winner,
       currentTurnPlayerId: room.currentTurnPlayerId,
+      placements: room.placements,
+      disconnectedPlayerIds: room.players.filter((player) => !player.isConnected).map((player) => player.id),
     };
   }
 
-  /**
-   * Get a specific player's board (for sending only their board to them).
-   */
   getPlayerBoard(roomId, playerId) {
     const room = this.rooms.get(roomId);
     if (!room) return null;
     return room.boards[playerId] || null;
   }
 
-  /**
-   * Handle player disconnect — starts a 30-second grace period.
-   */
   handleDisconnect(socketId, io) {
     const roomId = this.socketToRoom.get(socketId);
     if (!roomId) return;
@@ -257,68 +308,114 @@ class GameManager {
     const room = this.rooms.get(roomId);
     if (!room) return;
 
-    const player = room.players.find(p => p.socketId === socketId);
+    const player = room.players.find((entry) => entry.socketId === socketId);
     if (!player) return;
 
-    // Notify the other player
-    io.to(roomId).emit('playerDisconnected', { playerId: player.id, name: player.name });
+    player.isConnected = false;
+    this.socketToRoom.delete(socketId);
 
-    // Start a 30-second grace period
+    io.to(roomId).emit('playerDisconnected', {
+      playerId: player.id,
+      name: player.name,
+      roomState: this.getRoomState(roomId),
+    });
+    io.to(roomId).emit('roomStateUpdated', { roomState: this.getRoomState(roomId) });
+
+    if (this.disconnectTimers.has(player.id)) {
+      clearTimeout(this.disconnectTimers.get(player.id));
+    }
+
     const timer = setTimeout(() => {
-      // If still disconnected after 30s, end the game
-      const currentRoom = this.rooms.get(roomId);
-      if (currentRoom && currentRoom.phase !== 'gameOver') {
-        const otherPlayer = currentRoom.players.find(p => p.id !== player.id);
-        if (otherPlayer) {
-          currentRoom.winner = otherPlayer.id;
-          currentRoom.phase = 'gameOver';
-          io.to(roomId).emit('gameOver', {
-            winner: otherPlayer.id,
-            reason: 'opponent_disconnected',
-          });
-        }
-      }
       this.disconnectTimers.delete(player.id);
-    }, 30000);
+      this._removeDisconnectedPlayer(roomId, player.id, io);
+    }, DISCONNECT_GRACE_MS);
 
     this.disconnectTimers.set(player.id, timer);
-    this.socketToRoom.delete(socketId);
   }
 
-  /**
-   * Handle player reconnect — clears the grace period and updates socket ID.
-   */
   handleReconnect(roomId, playerId, newSocketId) {
     const room = this.rooms.get(roomId);
     if (!room) return { error: 'Room not found' };
 
-    const player = room.players.find(p => p.id === playerId);
+    const player = room.players.find((entry) => entry.id === playerId);
     if (!player) return { error: 'Player not found in room' };
 
-    // Clear disconnect timer
     if (this.disconnectTimers.has(playerId)) {
       clearTimeout(this.disconnectTimers.get(playerId));
       this.disconnectTimers.delete(playerId);
     }
 
-    // Update socket ID
     player.socketId = newSocketId;
+    player.isConnected = true;
     this.socketToRoom.set(newSocketId, roomId);
 
-    return { success: true, room: this.getRoomState(roomId), board: room.boards[playerId] };
+    return { success: true, room: this.getRoomState(roomId), board: room.boards[playerId] || null };
   }
 
-  /**
-   * Clean up a room.
-   */
+  _removeDisconnectedPlayer(roomId, playerId, io) {
+    const room = this.rooms.get(roomId);
+    if (!room) return;
+
+    const playerIndex = room.players.findIndex((player) => player.id === playerId);
+    if (playerIndex === -1) return;
+
+    const [player] = room.players.splice(playerIndex, 1);
+    delete room.boards[player.id];
+    delete room.readyStatus[player.id];
+    delete room.lineCount[player.id];
+    delete room.completedLines[player.id];
+    room.placements = room.placements.filter((entry) => entry.playerId !== player.id);
+
+    if (room.players.length === 0) {
+      this.deleteRoom(roomId);
+      return;
+    }
+
+    if (!room.players.some((entry) => entry.role === 'host')) {
+      room.players[0].role = 'host';
+    }
+
+    if (room.phase === 'playing') {
+      room.currentTurnPlayerId = this._getNextPlayablePlayerId(room.players, room.placements, playerIndex - 1);
+      this._finalizeGameIfNeeded(room);
+
+      if (room.phase === 'gameOver') {
+        io.to(roomId).emit('gameOver', {
+          winner: room.winner,
+          reason: 'player_disconnected',
+          roomState: this.getRoomState(roomId),
+        });
+      }
+    } else {
+      room.phase = room.players.length > 1 ? 'setup' : 'lobby';
+    }
+
+    io.to(roomId).emit('roomStateUpdated', { roomState: this.getRoomState(roomId) });
+  }
+
+  _getNextPlayablePlayerId(players, placements, currentIndex) {
+    if (players.length === 0) return null;
+
+    const placedIds = new Set(placements.map((entry) => entry.playerId));
+
+    for (let offset = 1; offset <= players.length; offset += 1) {
+      const candidate = players[(currentIndex + offset + players.length) % players.length];
+      if (candidate?.isConnected !== false && !placedIds.has(candidate.id)) {
+        return candidate.id;
+      }
+    }
+
+    return null;
+  }
+
   deleteRoom(roomId) {
     const room = this.rooms.get(roomId);
     if (room) {
-      room.players.forEach(p => {
-        this.socketToRoom.delete(p.socketId);
-        if (this.disconnectTimers.has(p.id)) {
-          clearTimeout(this.disconnectTimers.get(p.id));
-          this.disconnectTimers.delete(p.id);
+      room.players.forEach((player) => {
+        this.socketToRoom.delete(player.socketId);
+        if (this.disconnectTimers.has(player.id)) {
+          clearTimeout(this.disconnectTimers.get(player.id));
+          this.disconnectTimers.delete(player.id);
         }
       });
       this.rooms.delete(roomId);

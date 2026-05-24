@@ -52,6 +52,9 @@ app.set('trust proxy', 1);
 // Configure Socket.IO with CORS for the client app
 const io = new Server(server, {
   cors: corsOptions,
+  pingInterval: 25000,
+  pingTimeout: 60000,
+  transports: ['polling', 'websocket'],
 });
 
 // Middleware

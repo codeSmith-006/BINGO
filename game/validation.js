@@ -61,12 +61,25 @@ function validateMove(room, number, playerId) {
     return { valid: false, error: `Number ${number} already marked` };
   }
 
-  if (!room.players.some(p => p.id === playerId)) {
+  if (!room.players.some((p) => p.id === playerId)) {
     return { valid: false, error: 'Player not in this room' };
   }
 
-  if (room.winner) {
+  const player = room.players.find((entry) => entry.id === playerId);
+  if (player?.isConnected === false) {
+    return { valid: false, error: 'Player is disconnected' };
+  }
+
+  if (room.players.some((entry) => entry.isConnected === false)) {
+    return { valid: false, error: 'A player is reconnecting. Please wait.' };
+  }
+
+  if (room.phase === 'gameOver') {
     return { valid: false, error: 'Game is already over' };
+  }
+
+  if (room.placements?.some((entry) => entry.playerId === playerId)) {
+    return { valid: false, error: 'You already finished. Keep watching the game.' };
   }
 
   if (room.currentTurnPlayerId !== playerId) {

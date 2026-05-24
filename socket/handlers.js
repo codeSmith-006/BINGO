@@ -1,16 +1,17 @@
 /**
  * Socket.IO event handlers.
- * Each handler validates input via GameManager, then emits results.
  */
 const gameManager = require('../game/GameManager');
 
+function emitRoomState(io, roomId) {
+  io.to(roomId).emit('roomStateUpdated', {
+    roomState: gameManager.getRoomState(roomId),
+  });
+}
+
 function registerHandlers(io, socket) {
-  /**
-   * CREATE ROOM — Host creates a new game room.
-   * Emits: roomCreated (to host)
-   */
-  socket.on('createRoom', (callback) => {
-    const { room, playerId } = gameManager.createRoom(socket.id);
+  socket.on('createRoom', ({ maxPlayers, playerName } = {}, callback) => {
+    const { room, playerId } = gameManager.createRoom(socket.id, maxPlayers, playerName);
     socket.join(room.id);
 
     const response = {
@@ -23,21 +24,16 @@ function registerHandlers(io, socket) {
     if (typeof callback === 'function') {
       callback(response);
     }
-    socket.emit('roomCreated', response);
   });
 
-  /**
-   * JOIN ROOM — Second player joins an existing room.
-   * Emits: roomJoined (to joiner), playerJoined (to room)
-   */
-  socket.on('joinRoom', ({ roomId }, callback) => {
+  socket.on('joinRoom', ({ roomId, playerName }, callback) => {
     if (!roomId) {
       const err = { error: 'Room ID is required' };
       if (typeof callback === 'function') callback(err);
       return;
     }
 
-    const result = gameManager.joinRoom(roomId.toUpperCase(), socket.id);
+    const result = gameManager.joinRoom(roomId.toUpperCase(), socket.id, playerName);
 
     if (result.error) {
       const err = { error: result.error };
@@ -58,18 +54,13 @@ function registerHandlers(io, socket) {
     if (typeof callback === 'function') {
       callback(joinerResponse);
     }
-    socket.emit('roomJoined', joinerResponse);
 
-    // Notify all players in the room
     io.to(result.room.id).emit('playerJoined', {
       roomState: gameManager.getRoomState(result.room.id),
     });
+    emitRoomState(io, result.room.id);
   });
 
-  /**
-   * SUBMIT BOARD — Player submits their 5×5 number arrangement.
-   * Emits: boardSubmitted (to player)
-   */
   socket.on('submitBoard', ({ roomId, playerId, board }, callback) => {
     const result = gameManager.submitBoard(roomId, playerId, board);
 
@@ -80,15 +71,9 @@ function registerHandlers(io, socket) {
       return;
     }
 
-    const response = { success: true };
-    if (typeof callback === 'function') callback(response);
-    socket.emit('boardSubmitted', response);
+    if (typeof callback === 'function') callback({ success: true });
   });
 
-  /**
-   * PLAYER READY — Player indicates they're ready to play.
-   * Emits: playerReady (to room)
-   */
   socket.on('playerReady', ({ roomId, playerId }, callback) => {
     const result = gameManager.setReady(roomId, playerId);
 
@@ -104,14 +89,11 @@ function registerHandlers(io, socket) {
       allReady: result.allReady,
       roomState: gameManager.getRoomState(roomId),
     });
+    emitRoomState(io, roomId);
 
     if (typeof callback === 'function') callback({ success: true });
   });
 
-  /**
-   * START GAME — Host starts the game (both players must be ready).
-   * Emits: gameStarted (to room) with each player's board
-   */
   socket.on('startGame', ({ roomId, playerId }, callback) => {
     const result = gameManager.startGame(roomId, playerId);
 
@@ -122,9 +104,8 @@ function registerHandlers(io, socket) {
       return;
     }
 
-    // Send each player their own board
     const room = gameManager.rooms.get(roomId);
-    room.players.forEach(player => {
+    room.players.forEach((player) => {
       const playerSocket = io.sockets.sockets.get(player.socketId);
       if (playerSocket) {
         playerSocket.emit('gameStarted', {
@@ -133,14 +114,11 @@ function registerHandlers(io, socket) {
         });
       }
     });
+    emitRoomState(io, roomId);
 
     if (typeof callback === 'function') callback({ success: true });
   });
 
-  /**
-   * NUMBER CLICKED — A player clicks a number to mark it.
-   * Emits: numberMarked (to room), lineCompleted (to room), gameOver (to room)
-   */
   socket.on('numberClicked', ({ roomId, playerId, number }, callback) => {
     const result = gameManager.markNumber(roomId, playerId, number);
 
@@ -151,42 +129,36 @@ function registerHandlers(io, socket) {
       return;
     }
 
-    // Broadcast the marked number to all players
     io.to(roomId).emit('numberMarked', {
       number: result.number,
       markedBy: result.markedBy,
       markedNumbers: result.markedNumbers,
       lineUpdates: result.lineUpdates,
+      placements: result.placements,
+      newlyFinished: result.newlyFinished,
       roomState: gameManager.getRoomState(roomId),
     });
 
-    // Check if any player completed new lines
-    for (const [pid, count] of Object.entries(result.lineUpdates)) {
-      if (count > 0) {
-        io.to(roomId).emit('lineCompleted', {
-          playerId: pid,
-          lineCount: count,
-        });
-      }
+    if (result.newlyFinished?.length > 0 && !result.gameOver) {
+      io.to(roomId).emit('playerFinished', {
+        finishedPlayers: result.newlyFinished,
+        roomState: gameManager.getRoomState(roomId),
+      });
     }
 
-    // Check for winner
-    if (result.winner) {
+    if (result.gameOver) {
       io.to(roomId).emit('gameOver', {
         winner: result.winner,
         reason: 'bingo',
         lineUpdates: result.lineUpdates,
+        roomState: gameManager.getRoomState(roomId),
       });
     }
 
     if (typeof callback === 'function') callback({ success: true });
   });
 
-  /**
-   * RECONNECT — Player reconnects to an ongoing game.
-   * Emits: reconnected (to player), playerReconnected (to room)
-   */
-  socket.on('reconnect_attempt', ({ roomId, playerId }, callback) => {
+  socket.on('reconnectPlayer', ({ roomId, playerId }, callback) => {
     const result = gameManager.handleReconnect(roomId, playerId, socket.id);
 
     if (result.error) {
@@ -202,13 +174,15 @@ function registerHandlers(io, socket) {
       board: result.board,
     });
 
-    io.to(roomId).emit('playerReconnected', { playerId });
+    io.to(roomId).emit('playerReconnected', {
+      playerId,
+      roomState: gameManager.getRoomState(roomId),
+    });
+    emitRoomState(io, roomId);
+
     if (typeof callback === 'function') callback({ success: true });
   });
 
-  /**
-   * DISCONNECT — Handle player disconnection.
-   */
   socket.on('disconnect', () => {
     gameManager.handleDisconnect(socket.id, io);
   });
